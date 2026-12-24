@@ -214,7 +214,7 @@ priv layer SlowHnEx: http.Exchange needs { SlowGate, std.sys.Clock } {
         SlowGate.enter()
         defer SlowGate.leave()
         std.sys.Clock.sleep(std.time.millis(40i64))
-        let p: str = req.param(0u64) ?? "0"
+        let _p: str = req.param(0u64) ?? "0"
         http.Outcome.Reply(http.Response.text(200u16, "{\"id\":1,\"title\":\"slow\"}"))
     }
 }
@@ -279,6 +279,179 @@ test "concurrency above 64 opens more than 64 connections when max_conns_per_hos
                 let s1: FetchSummary = fetch_stories(base, ids.view_of(), 100u64)
                 assert s1.failures.len() == 0u64
                 assert http.ClientReactorCtrl.dials() > 64u64
+            }
+        }
+    }
+}
+
+
+// Retry and warm-up tests. FlakyHnEx fails the first request for selected ids by
+// closing the connection (a transport error), counts requests per path, and makes
+// /v0/maxitem.json fail so a failed warm-up can be checked.
+priv service FlakyLog {
+    fn hit(key: str) -> u64
+    fn count(key: str) -> u64
+}
+
+priv layer FlakyLogMem: FlakyLog {
+    let mu: std.sync.Mutex<Vec<(str, u64)>> = std.sync.Mutex.new(Vec.new())
+    fn hit(key: str) -> u64 {
+        std.sync.Mutex.with<Vec<(str, u64)>, u64>(mu, |mut counts: Vec<(str, u64)>| -> u64 {
+            let n: u64 = 0u64
+            let found: bool = false
+            for i in 0u64..counts.len() {
+                if counts[i].0 == key {
+                    counts[i] = (key.clone(), counts[i].1 + 1u64)
+                    n = counts[i].1
+                    found = true
+                    break
+                }
+            }
+            if !found {
+                counts.push((key.clone(), 1u64))
+                n = 1u64
+            }
+            n
+        })
+    }
+    fn count(key: str) -> u64 {
+        std.sync.Mutex.with<Vec<(str, u64)>, u64>(mu, |mut counts: Vec<(str, u64)>| -> u64 {
+            let n: u64 = 0u64
+            for i in 0u64..counts.len() {
+                if counts[i].0 == key {
+                    n = counts[i].1
+                }
+            }
+            n
+        })
+    }
+}
+
+priv layer FlakyHnEx: http.Exchange needs { FlakyLog } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v0/topstories.json", 1u32)?
+        b.add(http.Method.Get, "/v0/item/{id}", 2u32)?
+        b.add(http.Method.Get, "/v0/maxitem.json", 3u32)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match req.route_id() {
+            1u32 => {
+                let n: u64 = FlakyLog.hit("top")
+                if n <= 1u64 {
+                    http.Outcome.Abort
+                } else {
+                    http.Outcome.Reply(http.Response.text(200u16, "[11,12,13,14,15,16]"))
+                }
+            },
+            2u32 => {
+                let p: str = req.param(0u64) ?? ""
+                let n: u64 = FlakyLog.hit(p)
+                // 12 fails once, 13 always fails, 15 answers 500.
+                if p == "12.json" && n <= 1u64 {
+                    http.Outcome.Abort
+                } else if p == "13.json" {
+                    http.Outcome.Abort
+                } else if p == "15.json" {
+                    http.Outcome.Reply(http.Response.text(500u16, "boom"))
+                } else {
+                    let id: str = p.strip_suffix(".json") ?? p
+                    http.Outcome.Reply(http.Response.text(200u16, "{\"id\":${id},\"title\":\"Story ${id}\",\"url\":\"https://s.test/${id}\"}"))
+                }
+            },
+            3u32 => {
+                let _n: u64 = FlakyLog.hit("max")
+                http.Outcome.Abort
+            },
+            _ => http.Outcome.Reply(http.Response.status(404u16)),
+        }
+    }
+}
+
+test "retry: bounded retries, order preserved, failures reported, topstories retried, warm-up failure ignored" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, FlakyLogMem, MockStopMem, RetryStatsMem,
+        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.release(move port_ch)
+
+        scope {
+            let srv_task = fork {
+                let bound: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(5u64), drain_ms: 100u64 })
+                if move bound is .Ok((srv, handle)) {
+                    defer handle.release()
+                    let _ = port_ch.try_send(srv.port())
+                    provide { FlakyHnEx, MockStopTicker } {
+                        let _: Option<()> = try srv.run()
+                    }
+                } else {
+                    let _ = port_ch.try_send(0u16)
+                }
+            }
+            defer {
+                MockStop.stop()
+                let _ = std.tasks.Task.join_ok(move srv_task)
+            }
+            let port: u16 = port_ch.recv()?
+            assert port > 0u16
+            let base: str = "http://127.0.0.1:${port}/v0"
+            let cfg: http.ClientReactorConfig = http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true)
+
+            provide { http.LiteralLookup, http.Client.Reactor(cfg) } {
+                // Warm-up whose requests all fail still returns, and reports 0 successes.
+                let warm_ok: u64 = warmup_connections(base, 4u64)
+                assert warm_ok == 0u64
+                assert FlakyLog.count("max") == 4u64
+
+                // topstories fails once; without retries it fails, with one retry it recovers.
+                let no_retry: RetryPolicy = RetryPolicy { max_retries: 0u64, connect_ms: 10_000u64, retry_connect_ms: 10_000u64 }
+                let first: Result<Vec<i64>, HnError> = try {
+                    let v: Vec<i64> = fetch_top_story_ids_with_retry(base, 6u64, no_retry)?
+                    .Ok(v)
+                } catch {
+                    err => .Err(err),
+                }
+                assert first is .Err(_)
+                let one_retry: RetryPolicy = RetryPolicy { max_retries: 1u64, connect_ms: 10_000u64, retry_connect_ms: 10_000u64 }
+                let ids: Vec<i64> = fetch_top_story_ids_with_retry(base, 6u64, one_retry)?
+                assert ids == [11i64, 12i64, 13i64, 14i64, 15i64, 16i64]
+
+                // Without retries, the flaky item 12 fails and is reported.
+                let s0: FetchSummary = fetch_stories_with_retry(base, ids.view_of(), 4u64, no_retry)
+                assert s0.stories.len() == 3u64
+                assert s0.failures.len() == 3u64
+
+                // One retry recovers 12 but not 13 (always fails) and never retries the 500.
+                let before13: u64 = FlakyLog.count("13.json")
+                let before15: u64 = FlakyLog.count("15.json")
+                let s1: FetchSummary = fetch_stories_with_retry(base, ids.view_of(), 4u64, one_retry)
+                assert s1.stories.len() == 4u64
+                assert s1.stories[0].id == 11i64
+                assert s1.stories[1].id == 12i64
+                assert s1.stories[2].id == 14i64
+                assert s1.stories[3].id == 16i64
+                assert s1.failures.len() == 2u64
+                // One retry by blood-hn; Blood's client may itself resend once on a dropped connection.
+                assert FlakyLog.count("13.json") - before13 <= 3u64
+                assert FlakyLog.count("13.json") - before13 >= 2u64
+                assert FlakyLog.count("15.json") == before15 + 1u64
+
+                // Two retries: 13 is attempted exactly three times, then reported as failed.
+                let before13b: u64 = FlakyLog.count("13.json")
+                let two_retries: RetryPolicy = RetryPolicy { max_retries: 2u64, connect_ms: 10_000u64, retry_connect_ms: 10_000u64 }
+                let s2: FetchSummary = fetch_stories_with_retry(base, ids.view_of(), 4u64, two_retries)
+                assert FlakyLog.count("13.json") - before13b <= 5u64
+                assert FlakyLog.count("13.json") - before13b >= 3u64
+                assert s2.stories.len() == 4u64
+                assert s2.stories[0].id == 11i64
+                assert s2.stories[1].id == 12i64
+                assert s2.stories[2].id == 14i64
+                assert s2.stories[3].id == 16i64
+                assert s2.failures.len() == 2u64
+                assert s2.stories.len() + s2.failures.len() + s2.null_items == ids.len()
             }
         }
     }

@@ -2,7 +2,9 @@ namespace blood_hn
 
 priv const VERSION: str = "0.1.0"
 priv const DEFAULT_COUNT: u64 = 5u64
-priv const DEFAULT_CONCURRENCY: u64 = 64u64
+priv const DEFAULT_CONCURRENCY: u64 = 256u64
+priv const DEFAULT_RETRIES: u64 = 1u64
+priv const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 2_000u64
 
 priv struct CliArgs {
     number: u64 = DEFAULT_COUNT,
@@ -12,6 +14,10 @@ priv struct CliArgs {
     allow_http: bool = false,
     allow_private_ips: bool = false,
     profile: bool = false,
+    warmup: u64 = 0u64,
+    retries: u64 = DEFAULT_RETRIES,
+    connect_timeout_ms: u64 = DEFAULT_CONNECT_TIMEOUT_MS,
+    retry_connect_timeout_ms: u64 = REQUEST_TIMEOUT_MS,
     show_help: bool = false,
     show_version: bool = false,
 }
@@ -36,6 +42,29 @@ priv fn parse_args() -> CliArgs needs { std.sys.Env } fails { ArgError } {
             out.allow_private_ips = true
         } else if a == "--profile" {
             out.profile = true
+        } else if a == "--warmup" {
+            i = i + 1u64
+            let Some(val) = std.sys.Env.arg(i) else { fail ArgError { msg: "missing value for --warmup" } }
+            let w: u64 = std.num.parse_u64(val) ?? (fail ArgError { msg: "warmup must be a non-negative integer" })
+            out.warmup = w
+        } else if a == "--retries" {
+            i = i + 1u64
+            let Some(val) = std.sys.Env.arg(i) else { fail ArgError { msg: "missing value for --retries" } }
+            let v: u64 = std.num.parse_u64(val) ?? (fail ArgError { msg: "retries must be 0, 1 or 2" })
+            if v > 2u64 { fail ArgError { msg: "retries must be 0, 1 or 2" } }
+            out.retries = v
+        } else if a == "--connect-timeout-ms" {
+            i = i + 1u64
+            let Some(val) = std.sys.Env.arg(i) else { fail ArgError { msg: "missing value for --connect-timeout-ms" } }
+            let v: u64 = std.num.parse_u64(val) ?? (fail ArgError { msg: "connect timeout must be a positive integer" })
+            if v < 1u64 { fail ArgError { msg: "connect timeout must be a positive integer" } }
+            out.connect_timeout_ms = v
+        } else if a == "--retry-connect-timeout-ms" {
+            i = i + 1u64
+            let Some(val) = std.sys.Env.arg(i) else { fail ArgError { msg: "missing value for --retry-connect-timeout-ms" } }
+            let v: u64 = std.num.parse_u64(val) ?? (fail ArgError { msg: "retry connect timeout must be a positive integer" })
+            if v < 1u64 { fail ArgError { msg: "retry connect timeout must be a positive integer" } }
+            out.retry_connect_timeout_ms = v
         } else if a == "-n" || a == "--number" {
             i = i + 1u64
             let Some(val) = std.sys.Env.arg(i) else { fail ArgError { msg: "missing value for $a" } }
@@ -61,7 +90,7 @@ priv fn parse_args() -> CliArgs needs { std.sys.Env } fails { ArgError } {
 }
 
 priv fn help_text() -> str {
-    "Usage: blood-hn [options]\n\nOptions:\n  -n, --number <N>       Number of top stories to show (default: 5, max: 500)\n  -c, --concurrency <C>  Max concurrent HTTP requests (default: 64)\n  -u, --source-urls      Show raw source URLs\n  --base-url <URL>       Override Hacker News API base URL\n  --allow-http           Allow cleartext http:// and private IPs (for local mock servers)\n  --allow-private-ips    Allow RFC 6890 private/proxy IPs over HTTPS (TLS still verified)\n  --profile              Print phase timings and connection reuse stats to stderr\n  -h, --help             Show help\n  -v, --version          Show version\n"
+    "Usage: blood-hn [options]\n\nOptions:\n  -n, --number <N>       Number of top stories to show (default: 5, max: 500)\n  -c, --concurrency <C>  Max concurrent HTTP requests (default: 256)\n  -u, --source-urls      Show raw source URLs\n  --base-url <URL>       Override Hacker News API base URL\n  --allow-http           Allow cleartext http:// and private IPs (for local mock servers)\n  --allow-private-ips    Allow RFC 6890 private/proxy IPs over HTTPS (TLS still verified)\n  --profile              Print phase timings and connection reuse stats to stderr\n  --retries <R>          Retries per story or topstories request after a connect timeout,\n                         connect error, dropped connection or truncated reply (0-2, default: 1)\n  --connect-timeout-ms <MS>\n                         Connect timeout for the first attempt, covering DNS, TCP and TLS\n                         (default: 2000)\n  --retry-connect-timeout-ms <MS>\n                         Connect timeout for retry attempts (default: 10000)\n  --warmup <N>           Experimental: open N connections with /maxitem.json while\n                         topstories loads (default: 0, off)\n  -h, --help             Show help\n  -v, --version          Show version\n"
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
@@ -82,6 +111,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns
         return 0u8
     }
 
+    let policy: RetryPolicy = RetryPolicy {
+        max_retries: args.retries,
+        connect_ms: args.connect_timeout_ms,
+        retry_connect_ms: args.retry_connect_timeout_ms,
+    }
     let pool_cap: u64 = args.concurrency
     let cfg: http.ClientReactorConfig = http.ClientReactorConfig.default()
         .with_allow_http(args.allow_http)
@@ -90,18 +124,66 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns
         .with_max_idle_total(pool_cap)
         .with_max_conns_per_host(args.concurrency)
 
-    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(cfg) } {
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(cfg), RetryStatsMem } {
         let t_start: u64 = std.sys.Clock.now()
-        let ids: Vec<i64> = try {
-            fetch_top_story_ids(args.base_url, args.number)?
-        } catch {
-            err => {
-                std.sys.Stdio.eprintln("Error fetching top stories: $err")
+        // With --warmup N (off by default), N small /maxitem.json requests run in a forked
+        // task on the same client while topstories loads. The item fetch starts as soon as
+        // the ids arrive; warm connections that are already idle are reused, and the warm-up
+        // is joined only after the items are done. A failed warm-up never fails the run.
+        // With --warmup 0 the original sequential path runs unchanged.
+        let ids: Vec<i64> = Vec.new()
+        let summary: FetchSummary = FetchSummary { stories: Vec.new(), failures: Vec.new(), null_items: 0u64, fetch_ns: 0u64, decode_ns: 0u64 }
+        let t_ids: u64 = 0u64
+        let warm_n: u64 = std.num.min(std.num.min(args.warmup, args.number), args.concurrency)
+        if warm_n == 0u64 {
+            ids = try {
+                fetch_top_story_ids_with_retry(args.base_url, args.number, policy)?
+            } catch {
+                err => {
+                    std.sys.Stdio.eprintln("Error fetching top stories: $err")
+                    return 1u8
+                },
+            }
+            t_ids = std.sys.Clock.now()
+            summary = fetch_stories_with_retry(args.base_url, ids.view_of(), args.concurrency, policy)
+        } else {
+            let fetched: (FetchSummary, u64, u64) = scope {
+                let warm = fork {
+                    warmup_connections(args.base_url, warm_n)
+                }
+                let ids_r: Result<Vec<i64>, HnError> = try {
+                    let v: Vec<i64> = fetch_top_story_ids_with_retry(args.base_url, args.number, policy)?
+                    .Ok(v)
+                } catch {
+                    err => .Err(err),
+                }
+                let t_ids_in: u64 = std.sys.Clock.now()
+                let out: (FetchSummary, u64, u64) = match ids_r {
+                    .Ok(got) => {
+                        let sm: FetchSummary = fetch_stories_with_retry(args.base_url, got.view_of(), args.concurrency, policy)
+                        (sm, t_ids_in, 0u64)
+                    },
+                    .Err(_) => (FetchSummary { stories: Vec.new(), failures: Vec.new(), null_items: 0u64, fetch_ns: 0u64, decode_ns: 0u64 }, t_ids_in, 1u64),
+                }
+                let warm_ok: u64 = std.tasks.Task.join_ok(move warm)
+                if args.profile {
+                    std.sys.Stdio.eprintln("warmup: requested=${args.warmup} sent=${warm_n} ok=${warm_ok}")
+                }
+                match ids_r {
+                    .Err(err) => {
+                        std.sys.Stdio.eprintln("Error fetching top stories: $err")
+                    },
+                    .Ok(_) => {},
+                }
+                out
+            }
+            let (sm, t_ids_in, ids_failed) = fetched
+            if ids_failed == 1u64 {
                 return 1u8
-            },
+            }
+            summary = sm
+            t_ids = t_ids_in
         }
-        let t_ids: u64 = std.sys.Clock.now()
-        let summary: FetchSummary = fetch_stories(args.base_url, ids.view_of(), args.concurrency)
         let t_print0: u64 = std.sys.Clock.now()
 
         let buf: str = std.text.with_capacity(summary.stories.len() * 256u64)
@@ -130,7 +212,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns
             let total_ms: u64 = (t_end - t_start) / 1_000_000u64
             let dials: u64 = http.ClientReactorCtrl.dials()
             let reuses: u64 = http.ClientReactorCtrl.reuses()
-            std.sys.Stdio.eprintln("profile: total=${total_ms}ms ids=${ids_ms}ms fetch=${fetch_ms}ms decode=${decode_us}us print=${print_us}us stories=${summary.stories.len()} nulls=${summary.null_items} failures=${summary.failures.len()} dials=${dials} reuses=${reuses}")
+            std.sys.Stdio.eprintln("profile: total=${total_ms}ms ids=${ids_ms}ms fetch=${fetch_ms}ms decode=${decode_us}us print=${print_us}us stories=${summary.stories.len()} nulls=${summary.null_items} failures=${summary.failures.len()} dials=${dials} reuses=${reuses} retries_top=${RetryStats.top()} retries_story=${RetryStats.story()}")
         }
 
         if !write_ok || summary.failures.len() > 0u64 {

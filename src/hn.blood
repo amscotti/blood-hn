@@ -36,14 +36,14 @@ pub fn decode_story_or_null(body: str, url: str) -> Option<Story> fails { HnErro
     let story: Story = try {
         std.json.decode<Story>(trimmed)?
     } catch {
-        err => fail HnError.Decode { url: url.clone(), detail: err.format() },
+        err => fail HnError.Decode { url: url.clone(), detail: "$err" },
     }
     Option.Some(story)
 }
 
 pub fn fetch_top_story_ids(base_url: str, count: u64) -> Vec<i64> needs { http.Client } fails { HnError } {
     let url: str = "${base_url}/topstories.json"
-    let req: http.ClientRequest = http.ClientRequest.get(url.clone()).with_timeout(http.ClientTimeout {
+    let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(http.ClientTimeout {
         connect_ms: REQUEST_TIMEOUT_MS,
         headers_ms: REQUEST_TIMEOUT_MS,
         total_ms: REQUEST_TIMEOUT_MS,
@@ -65,7 +65,7 @@ pub fn fetch_top_story_ids(base_url: str, count: u64) -> Vec<i64> needs { http.C
     let ids: Vec<i64> = try {
         std.json.decode<Vec<i64>>(text)?
     } catch {
-        err => fail HnError.Decode { url: url.clone(), detail: err.format() },
+        err => fail HnError.Decode { url: url.clone(), detail: "$err" },
     }
     let limit: u64 = std.num.min(count, ids.len())
     let out: Vec<i64> = Vec.with_capacity(limit)
@@ -109,7 +109,7 @@ pub fn fetch_stories(base_url: str, ids: [i64], max_in_flight: u64) -> FetchSumm
                     failures.push(HnError.HttpStatus { url: url.clone(), status: resp.status })
                 } else {
                     match (try resp.text()) {
-                        .Ok(body) => match (try decode_story_or_null(body, url.clone())) {
+                        .Ok(body) => match (try decode_story_or_null(body, url)) {
                             .Ok(.Some(story)) => stories.push(story),
                             .Ok(.None) => { null_items = null_items + 1u64 },
                             .Err(err) => failures.push(err),
@@ -130,4 +130,255 @@ pub fn fetch_stories(base_url: str, ids: [i64], max_in_flight: u64) -> FetchSumm
         fetch_ns: t1 - t0,
         decode_ns: t2 - t1,
     }
+}
+
+
+/// Open up to `count` connections by fetching `/v0/maxitem.json` so they can be
+/// returned to the idle pool before the item batch. Failures are counted and ignored.
+pub fn warmup_connections(base_url: str, count: u64) -> u64 needs { http.Client } {
+    if count == 0u64 {
+        return 0u64
+    }
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: REQUEST_TIMEOUT_MS,
+        headers_ms: REQUEST_TIMEOUT_MS,
+        total_ms: REQUEST_TIMEOUT_MS,
+        idle_ms: REQUEST_TIMEOUT_MS,
+    }
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity(count)
+    let url: str = "${base_url}/maxitem.json"
+    for _i in 0u64..count {
+        reqs.push(http.ClientRequest.get(url).with_timeout(timeout))
+    }
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), count)
+    let ok: u64 = 0u64
+    for i in 0u64..results.len() {
+        match results[i] {
+            .Ok(resp) => {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    ok = ok + 1u64
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    ok
+}
+
+
+/// Bounded retry policy for connect timeouts and transport failures.
+@derive(Copy, Eq, Show)
+pub struct RetryPolicy {
+    pub max_retries: u64,
+    /// connect_ms for the first attempt (DNS, TCP connect and TLS handshake).
+    pub connect_ms: u64,
+    /// connect_ms for retry attempts.
+    pub retry_connect_ms: u64,
+}
+
+/// Retry counters for --profile. Reset before a run and read afterwards.
+pub service RetryStats {
+    fn reset()
+    fn add_top(n: u64)
+    fn add_story(n: u64)
+    fn top() -> u64
+    fn story() -> u64
+}
+
+pub layer RetryStatsMem: RetryStats {
+    let top_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let story_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn reset() {
+        top_n.store(0u64, std.sync.Ordering.Release)
+        story_n.store(0u64, std.sync.Ordering.Release)
+    }
+    fn add_top(n: u64) {
+        let _ = top_n.fetch_add(n, std.sync.Ordering.AcqRel)
+    }
+    fn add_story(n: u64) {
+        let _ = story_n.fetch_add(n, std.sync.Ordering.AcqRel)
+    }
+    fn top() -> u64 { top_n.load(std.sync.Ordering.Acquire) }
+    fn story() -> u64 { story_n.load(std.sync.Ordering.Acquire) }
+}
+
+pub const NO_RETRY: RetryPolicy = RetryPolicy { max_retries: 0u64, connect_ms: REQUEST_TIMEOUT_MS, retry_connect_ms: REQUEST_TIMEOUT_MS }
+
+fn timeout_with_connect(connect_ms: u64) -> http.ClientTimeout {
+    http.ClientTimeout {
+        connect_ms: connect_ms,
+        headers_ms: REQUEST_TIMEOUT_MS,
+        total_ms: REQUEST_TIMEOUT_MS,
+        idle_ms: REQUEST_TIMEOUT_MS,
+    }
+}
+
+/// Only failures that happened while connecting, or a dropped connection, are retried.
+/// TLS verification failures, HTTP statuses and decode errors are never retried.
+pub fn is_retryable_transport(err: http.ClientError) -> bool {
+    match err {
+        .Request { kind, .. } => match kind {
+            .Connect { .. } => true,
+            .Timeout { phase } => phase == .Connect,
+            .Transport { .. } | .BodyRead { .. } => true,
+            // A connection dropped mid-handshake surfaces as Tls/Closed; certificate
+            // and protocol failures stay non-retryable.
+            .Tls { kind, .. } => kind == .Closed,
+            _ => false,
+        },
+        .Response { .. } => false,
+    }
+}
+
+/// True when an earlier attempt of this request may still be stalled in its connect
+/// phase, so the retry must not queue behind the connection limit.
+fn may_hold_connect_slot(res: Result<http.ClientResponse, http.ClientError>) -> bool {
+    match res {
+        .Err(.Request { kind, .. }) => match kind {
+            .Timeout { phase } => phase == .Connect,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn fetch_top_story_ids_with_retry(base_url: str, count: u64, policy: RetryPolicy) -> Vec<i64> needs { http.Client, RetryStats } fails { HnError } {
+    if policy.max_retries == 0u64 && policy.connect_ms == REQUEST_TIMEOUT_MS {
+        return fetch_top_story_ids(base_url, count)?
+    }
+    let url: str = "${base_url}/topstories.json"
+    let attempt: u64 = 0u64
+    loop {
+        let connect_ms: u64 = if attempt == 0u64 { policy.connect_ms } else { policy.retry_connect_ms }
+        let req: http.ClientRequest = http.ClientRequest.get(url).with_timeout(timeout_with_connect(connect_ms))
+        match (try http.Client.execute(req)) {
+            .Ok(resp) => return decode_ids(resp, url, count)?,
+            .Err(err) => {
+                if attempt < policy.max_retries && is_retryable_transport(err) {
+                    attempt = attempt + 1u64
+                    RetryStats.add_top(1u64)
+                } else {
+                    fail HnError.Transport { url: url.clone(), detail: "$err" }
+                }
+            },
+        }
+    }
+    fail HnError.Transport { url: url.clone(), detail: "unreachable" }
+}
+
+fn decode_ids(resp: http.ClientResponse, url: str, count: u64) -> Vec<i64> fails { HnError } {
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail HnError.HttpStatus { url: url.clone(), status: resp.status }
+    }
+    let text: str = try {
+        resp.text()?
+    } catch {
+        err => fail HnError.Decode { url: url.clone(), detail: "$err" },
+    }
+    let ids: Vec<i64> = try {
+        std.json.decode<Vec<i64>>(text)?
+    } catch {
+        err => fail HnError.Decode { url: url.clone(), detail: "$err" },
+    }
+    let limit: u64 = std.num.min(count, ids.len())
+    let out: Vec<i64> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        out.push(ids[i])
+    }
+    out
+}
+
+/// Like `fetch_stories`, but re-sends only the items whose request failed with a
+/// connect timeout, connect error or transport error, at most `policy.max_retries`
+/// times. Results stay in `ids` order; an item that still fails is reported in
+/// `failures`.
+pub fn fetch_stories_with_retry(base_url: str, ids: [i64], max_in_flight: u64, policy: RetryPolicy) -> FetchSummary needs { http.Client, std.sys.Clock, RetryStats } {
+    if policy.max_retries == 0u64 && policy.connect_ms == REQUEST_TIMEOUT_MS {
+        return fetch_stories(base_url, ids, max_in_flight)
+    }
+    let urls: Vec<str> = Vec.with_capacity(ids.len())
+    for id in ids {
+        urls.push("${base_url}/item/${id}.json")
+    }
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity(ids.len())
+    for u in urls {
+        reqs.push(http.ClientRequest.get(u).with_timeout(timeout_with_connect(policy.connect_ms)))
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), max_in_flight)
+
+    let attempt: u64 = 0u64
+    while attempt < policy.max_retries {
+        let pending: Vec<u64> = Vec.new()
+        let held: bool = false
+        for i in 0u64..results.len() {
+            match results[i] {
+                .Err(err) => {
+                    if is_retryable_transport(err) {
+                        pending.push(i)
+                        if may_hold_connect_slot(results[i]) {
+                            held = true
+                        }
+                    }
+                },
+                .Ok(_) => {},
+            }
+        }
+        if pending.len() == 0u64 {
+            break
+        }
+        let retry_reqs: Vec<http.ClientRequest> = Vec.with_capacity(pending.len())
+        for i in pending {
+            retry_reqs.push(http.ClientRequest.get(urls[i]).with_timeout(timeout_with_connect(policy.retry_connect_ms)))
+        }
+        // A stalled earlier attempt can keep a connection slot until its own connect
+        // timeout, so do not let the retry queue behind the per-host limit.
+        let limit: u64 = if held { max_in_flight + pending.len() } else { max_in_flight }
+        RetryStats.add_story(pending.len())
+        let retried: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(retry_reqs.view_of(), limit)
+        for j in 0u64..pending.len() {
+            results[pending[j]] = retried[j].clone()
+        }
+        attempt = attempt + 1u64
+    }
+    let t1: u64 = std.sys.Clock.now()
+
+    let summary: FetchSummary = summarize_results(urls, results)
+    FetchSummary {
+        stories: summary.stories,
+        failures: summary.failures,
+        null_items: summary.null_items,
+        fetch_ns: t1 - t0,
+        decode_ns: summary.decode_ns,
+    }
+}
+
+fn summarize_results(urls: Vec<str>, results: Vec<Result<http.ClientResponse, http.ClientError>>) -> FetchSummary needs { std.sys.Clock } {
+    let td0: u64 = std.sys.Clock.now()
+    let stories: Vec<Story> = Vec.with_capacity(urls.len())
+    let failures: Vec<HnError> = Vec.new()
+    let null_items: u64 = 0u64
+    for i in 0u64..results.len() {
+        let url: str = urls[i]
+        match results[i] {
+            .Ok(resp) => {
+                if resp.status < 200u16 || resp.status >= 300u16 {
+                    failures.push(HnError.HttpStatus { url: url.clone(), status: resp.status })
+                } else {
+                    match (try resp.text()) {
+                        .Ok(body) => match (try decode_story_or_null(body, url)) {
+                            .Ok(.Some(story)) => stories.push(story),
+                            .Ok(.None) => { null_items = null_items + 1u64 },
+                            .Err(err) => failures.push(err),
+                        },
+                        .Err(err) => failures.push(HnError.Decode { url: url.clone(), detail: "$err" }),
+                    }
+                }
+            },
+            .Err(err) => failures.push(HnError.Transport { url: url.clone(), detail: "$err" }),
+        }
+    }
+    let td1: u64 = std.sys.Clock.now()
+    FetchSummary { stories, failures, null_items, fetch_ns: 0u64, decode_ns: td1 - td0 }
 }
