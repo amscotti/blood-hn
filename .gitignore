@@ -3,3 +3,5 @@ target/
 build/
 .blood/
 *.profraw
+bench/results/
+bench/__pycache__/

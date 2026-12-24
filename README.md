@@ -22,3 +22,7 @@ blood build --release blood_hn.main -o ./blood-hn
 ```
 
 On a machine whose DNS answers with an address in an RFC 6890 special-use range, Blood's client refuses the connection unless `--allow-private-ips` is passed. TLS certificate verification stays on. This sandbox resolves hacker-news.firebaseio.com to 198.18.128.2, so runs here used that flag.
+
+## Benchmarks
+
+See [BENCHMARKS.md](BENCHMARKS.md). The default concurrency stays 64. A local TLS mock with a listen backlog of 100 made high connection counts look slow; with backlog 4096, `-c 256` is the fastest local Blood setting. Live, higher concurrency is faster only on runs that complete, and it fails more often than the default.
