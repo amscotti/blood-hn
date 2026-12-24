@@ -41,10 +41,10 @@ test "format_story emits OSC 8 clickable title and falls back for missing URL" {
     assert std.text.contains(out2, "comments: 0\tuser: unknown")
 }
 
-test "decode_story_or_null handles valid JSON, null, and missing optional fields" {
-    let s1: Option<Story> = decode_story_or_null("{\"id\":7,\"title\":\"Hi\",\"score\":3}", "u")?
+test "story JSON decodes with missing optional fields, and null decodes to None" {
+    let s1: Option<Story> = std.json.decode<Option<Story>>("{\"id\":7,\"title\":\"Hi\",\"score\":3}")?
     assert s1 == .Some(Story { id: 7i64, title: .Some("Hi"), url: .None, score: .Some(3i64), descendants: .None, by: .None })
-    let s2: Option<Story> = decode_story_or_null("null", "u")?
+    let s2: Option<Story> = std.json.decode<Option<Story>>("null")?
     assert s2 == .None
 }
 
@@ -162,7 +162,6 @@ test "mock server: ordering, null item, missing URL, HTTP 500 resilience, concur
                 assert summary.stories[0].id == 10i64
                 assert summary.stories[1].id == 40i64
                 assert summary.stories[2].id == 50i64
-                assert summary.null_items == 1u64
                 assert summary.failures.len() == 1u64
                 assert MockStats.max_in_flight() <= 2u64
 
@@ -172,113 +171,6 @@ test "mock server: ordering, null item, missing URL, HTTP 500 resilience, concur
                 assert std.text.contains(out0, "\x1b]8;;https://one.test\x1b\\First\x1b]8;;\x1b\\")
                 assert std.text.contains(out1, "\x1b]8;;https://news.ycombinator.com/item?id=40\x1b\\Ask HN: No URL\x1b]8;;\x1b\\")
                 assert std.text.contains(out2, "\x1b]8;;https://five.test\x1b\\Last[31mRed\x1b]8;;\x1b\\")
-            }
-        }
-    }
-}
-
-priv service SlowGate {
-    fn enter()
-    fn leave()
-    fn peak() -> u64
-    fn reset()
-}
-
-priv layer SlowGateMem: SlowGate {
-    let cur: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-    let peak_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-    fn enter() {
-        let now: u64 = cur.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
-        loop {
-            let prev: u64 = peak_n.load(std.sync.Ordering.Acquire)
-            if now <= prev { break }
-            let (_, ok): (u64, bool) = peak_n.compare_exchange(prev, now, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-            if ok { break }
-        }
-    }
-    fn leave() {
-        let _ = cur.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-    }
-    fn peak() -> u64 { peak_n.load(std.sync.Ordering.Acquire) }
-    fn reset() {
-        cur.store(0u64, std.sync.Ordering.Release)
-        peak_n.store(0u64, std.sync.Ordering.Release)
-    }
-}
-
-priv layer SlowHnEx: http.Exchange needs { SlowGate, std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
-        b.add(http.Method.Get, "/v0/item/{id}", 1u32)?
-    }
-    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        SlowGate.enter()
-        defer SlowGate.leave()
-        std.sys.Clock.sleep(std.time.millis(40i64))
-        let p: str = req.param(0u64) ?? "0"
-        http.Outcome.Reply(http.Response.text(200u16, "{\"id\":1,\"title\":\"slow\"}"))
-    }
-}
-
-priv fn slow_ids(n: u64) -> Vec<i64> {
-    let out: Vec<i64> = Vec.with_capacity(n)
-    for i in 0u64..n {
-        out.push((i + 1u64).to_i64())
-    }
-    out
-}
-
-test "concurrency above 64 opens more than 64 connections when max_conns_per_host matches" {
-    provide {
-        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, SlowGateMem, MockStopMem,
-        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
-    } {
-        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
-        defer std.sync.Channel.release(move port_ch)
-
-        scope {
-            let srv_task = fork {
-                let bound: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(5u64), drain_ms: 100u64 })
-                if move bound is .Ok((srv, handle)) {
-                    defer handle.release()
-                    let _ = port_ch.try_send(srv.port())
-                    provide { SlowHnEx, MockStopTicker } {
-                        let _: Option<()> = try srv.run()
-                    }
-                } else {
-                    let _ = port_ch.try_send(0u16)
-                }
-            }
-            defer {
-                MockStop.stop()
-                let _ = std.tasks.Task.join_ok(move srv_task)
-            }
-            let port: u16 = port_ch.recv()?
-            assert port > 0u16
-            let base: str = "http://127.0.0.1:${port}/v0"
-            let ids: Vec<i64> = slow_ids(100u64)
-
-            let cfg_default: http.ClientReactorConfig = http.ClientReactorConfig.default()
-                .with_allow_http(true)
-                .with_allow_private_ips(true)
-            provide { http.LiteralLookup, http.Client.Reactor(cfg_default) } {
-                SlowGate.reset()
-                let s0: FetchSummary = fetch_stories(base, ids.view_of(), 100u64)
-                assert s0.failures.len() == 0u64
-                assert http.ClientReactorCtrl.dials() <= 64u64
-            }
-
-            let cfg_wide: http.ClientReactorConfig = http.ClientReactorConfig.default()
-                .with_allow_http(true)
-                .with_allow_private_ips(true)
-                .with_max_conns_per_host(100u64)
-                .with_max_idle_per_host(100u64)
-                .with_max_idle_total(100u64)
-            provide { http.LiteralLookup, http.Client.Reactor(cfg_wide) } {
-                SlowGate.reset()
-                let s1: FetchSummary = fetch_stories(base, ids.view_of(), 100u64)
-                assert s1.failures.len() == 0u64
-                assert http.ClientReactorCtrl.dials() > 64u64
             }
         }
     }

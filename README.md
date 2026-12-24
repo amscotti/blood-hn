@@ -1,24 +1,68 @@
 # blood-hn
 
-A Blood (v0.0.21) port of Anthony Scotti's Hacker News CLI (amscotti/hn-node, amscotti/hn-top, amscotti/hacker_news).
+A small command-line example for trying asynchronous code in [Blood](https://blood-lang.org). It fetches the top stories from [Hacker News](https://news.ycombinator.com/) using the [Hacker News API from Firebase](https://github.com/HackerNews/API) and prints them in order, with each title as a clickable link to the story.
 
-Fetches up to 500 top stories concurrently from the Hacker News Firebase API over HTTPS (HTTP/1.1 + TLS 1.3 with system CA verification), formats them using hn-node's color palette, wraps each title in a clickable OSC 8 terminal hyperlink to the story's URL (falling back to the HN discussion URL when a story has no URL), and strips terminal control characters from untrusted text.
+This project is the Blood version of the [Bun](https://github.com/amscotti/hn-node) and [C#](https://github.com/amscotti/hn-top) implementations.
 
-`-c` / `--concurrency` sets both `execute_all`'s `max_in_flight` and the reactor's `max_conns_per_host`, and sizes the idle pool to the same number. The default is 64. Leaving `max_conns_per_host` at 0 makes `execute_all` apply its own default of 64 connections per host, so a higher `-c` would not open more connections.
+## Running
 
-## Build and run
+### With Docker
 
-Requires Blood 0.0.21+ and Clang 16+ on Linux/macOS:
+Docker is the easiest way to run it. The image installs the Blood compiler and Clang, runs the tests, and builds the app, so you don't need to set up Blood yourself.
 
-```sh
-blood pkg lock
-blood check
-blood test
-blood build --release blood_hn.main -o ./blood-hn
-
-# normal machine with direct internet access
-./blood-hn -n 500
-./blood-hn -n 500 -c 256 -u --profile
+```bash
+docker build -t blood-hn .
+docker run --rm -t blood-hn -n 10
 ```
 
-On a machine whose DNS answers with an address in an RFC 6890 special-use range, Blood's client refuses the connection unless `--allow-private-ips` is passed. TLS certificate verification stays on. This sandbox resolves hacker-news.firebaseio.com to 198.18.128.2, so runs here used that flag.
+The image builds for `linux/amd64` and `linux/arm64`, so it runs natively on Apple Silicon Macs.
+
+### With Blood
+
+Requires [Blood](https://github.com/anomalyco/blood/releases) 0.0.22 and Clang 16 or newer.
+
+```bash
+blood pkg fetch
+blood build --release blood_hn.main -o ./blood-hn
+./blood-hn -n 10
+```
+
+### Command Line Arguments
+
+```
+  -n, --number <N>    Number of top stories to show (default: 5, max: 500)
+
+  -u, --source-urls   Show raw source URLs
+
+  -h, --help          Show help
+
+  -v, --version       Show version
+```
+
+### Example Output
+
+```
+Judge bans Meta glasses in the Netherlands
+score: 1082	comments: 546	user: Vinnl
+url: https://news.ycombinator.com/item?id=51036197
+
+Jensen Huang says Nvidia will now be a frontier AI model company
+score: 670	comments: 413	user: theanonymousone
+url: https://news.ycombinator.com/item?id=51036170
+```
+
+In a terminal the titles are bold and link to the story (or to its Hacker News discussion when the story has no URL). Terminal control characters in titles and URLs are removed before printing.
+
+## How the async part works
+
+The app first fetches the list of top story ids. It then builds one request per story and passes them to `http.Client.execute_all`, which runs them concurrently with at most 64 requests in flight and returns one result per request in the same order. Each result is decoded on its own: deleted stories (a JSON `null`) are skipped, and a story that fails is reported as a warning on stderr without stopping the others. The HTTP client is provided once in `main` with `provide { http.Client.Host }`, and the fetch functions declare `needs { http.Client }`.
+
+## Development
+
+```bash
+blood check
+blood test
+blood lint
+```
+
+The tests start a local mock Hacker News server and check that stories come back in order, deleted stories are skipped, a story that returns HTTP 500 doesn't stop the rest, the in-flight limit is respected, and titles are clickable.
