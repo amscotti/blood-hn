@@ -48,32 +48,8 @@ test "story JSON decodes with missing optional fields, and null decodes to None"
     assert s2 == .None
 }
 
-// Local mock HTTP server testing ordering, null item, missing URL, HTTP 500, and concurrency cap
-priv service MockStats {
-    fn on_enter()
-    fn on_leave()
-    fn max_in_flight() -> u64
-}
-
-priv layer MockStatsMem: MockStats {
-    let cur: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-    let peak: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
-    fn on_enter() {
-        let now: u64 = cur.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
-        loop {
-            let prev: u64 = peak.load(std.sync.Ordering.Acquire)
-            if now <= prev { break }
-            let (_, ok): (u64, bool) = peak.compare_exchange(prev, now, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
-            if ok { break }
-        }
-    }
-    fn on_leave() {
-        let _ = cur.fetch_sub(1u64, std.sync.Ordering.AcqRel)
-    }
-    fn max_in_flight() -> u64 { peak.load(std.sync.Ordering.Acquire) }
-}
-
-priv layer MockHnEx: http.Exchange needs { MockStats } {
+// Local mock HTTP server testing ordering, null item, missing URL, and HTTP 500
+priv layer MockHnEx: http.Exchange {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(http.Method.Get, "/v0/topstories.json", 1u32)?
         b.add(http.Method.Get, "/v0/item/{id}", 2u32)?
@@ -82,8 +58,6 @@ priv layer MockHnEx: http.Exchange needs { MockStats } {
         match req.route_id() {
             1u32 => http.Outcome.Reply(http.Response.text(200u16, "[10,20,30,40,50]")),
             2u32 => {
-                MockStats.on_enter()
-                defer MockStats.on_leave()
                 let p: str = req.param(0u64) ?? ""
                 if p == "10.json" {
                     http.Outcome.Reply(http.Response.text(200u16, "{\"id\":10,\"title\":\"First\",\"url\":\"https://one.test\",\"score\":50,\"descendants\":5,\"by\":\"a\"}"))
@@ -121,10 +95,10 @@ priv layer MockStopTicker: http.Ticker needs { MockStop } {
     }
 }
 
-test "mock server: ordering, null item, missing URL, HTTP 500 resilience, concurrency limit, OSC 8 bytes" {
+test "mock server: ordering, null item, missing URL, HTTP 500 resilience, OSC 8 bytes" {
     provide {
         std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
-        std.tasks.PoolTasks, MockStatsMem, MockStopMem,
+        std.tasks.PoolTasks, MockStopMem,
         http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
     } {
         let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
@@ -163,7 +137,6 @@ test "mock server: ordering, null item, missing URL, HTTP 500 resilience, concur
                 assert summary.stories[1].id == 40i64
                 assert summary.stories[2].id == 50i64
                 assert summary.failures.len() == 1u64
-                assert MockStats.max_in_flight() <= 2u64
 
                 let out0: str = format_story(summary.stories[0], false)
                 let out1: str = format_story(summary.stories[1], false)

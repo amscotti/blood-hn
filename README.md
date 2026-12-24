@@ -12,14 +12,14 @@ Docker is the easiest way to run it. The image installs the Blood compiler and C
 
 ```bash
 docker build -t blood-hn .
-docker run --rm -t blood-hn -n 10
+docker run --rm --init -t blood-hn -n 10
 ```
 
-The image builds for `linux/amd64` and `linux/arm64`, so it runs natively on Apple Silicon Macs.
+The image builds for `linux/amd64` and `linux/arm64`. `--init` lets Ctrl-C stop the container right away.
 
 ### With Blood
 
-Requires [Blood](https://github.com/anomalyco/blood/releases) 0.0.22 and Clang 16 or newer.
+Requires [Blood](https://github.com/anomalyco/blood/releases) 0.0.22 and Clang 16 or newer. [mise](https://mise.jdx.dev) can install the compiler with `mise use github:anomalyco/blood@0.0.22`; Clang is installed separately.
 
 ```bash
 blood pkg fetch
@@ -51,7 +51,7 @@ score: 670	comments: 413	user: theanonymousone
 url: https://news.ycombinator.com/item?id=51036170
 ```
 
-In a terminal the titles are bold and link to the story (or to its Hacker News discussion when the story has no URL). Terminal control characters in titles and URLs are removed before printing.
+Titles are bold and link to the story (or to its Hacker News discussion when the story has no URL). Terminal control characters in titles and URLs are removed before printing.
 
 ## How the async part works
 
@@ -65,4 +65,4 @@ blood test
 blood lint
 ```
 
-The tests start a local mock Hacker News server and check that stories come back in order, deleted stories are skipped, a story that returns HTTP 500 doesn't stop the rest, the in-flight limit is respected, and titles are clickable.
+The tests start a local mock Hacker News server and check that stories come back in order, deleted stories are skipped, a story that returns HTTP 500 doesn't stop the rest, and titles are clickable.
