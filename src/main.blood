@@ -1,0 +1,182 @@
+namespace blood_hn
+
+priv const VERSION: str = "0.1.0"
+priv const DEFAULT_COUNT: u64 = 5u64
+priv const MAX_COUNT: u64 = 500u64
+priv const DEFAULT_CONCURRENCY: u64 = 64u64
+
+priv struct CliArgs {
+    number: u64 = DEFAULT_COUNT,
+    concurrency: u64 = DEFAULT_CONCURRENCY,
+    source_urls: bool = false,
+    base_url: str = DEFAULT_BASE_URL,
+    allow_http: bool = false,
+    allow_private_ips: bool = false,
+    profile: bool = false,
+    show_help: bool = false,
+    show_version: bool = false,
+}
+
+priv struct ArgError { msg: str }
+
+priv fn parse_story_count(val: str) -> u64 fails { ArgError } {
+    let n: u64 = std.num.parse_u64(val) ?? (fail ArgError { msg: "number of stories must be between 1 and ${MAX_COUNT}" })
+    if n < 1u64 || n > MAX_COUNT {
+        fail ArgError { msg: "number of stories must be between 1 and ${MAX_COUNT}" }
+    }
+    n
+}
+
+priv fn parse_concurrency(val: str) -> u64 fails { ArgError } {
+    let c: u64 = std.num.parse_u64(val) ?? (fail ArgError { msg: "concurrency must be a positive integer" })
+    if c < 1u64 {
+        fail ArgError { msg: "concurrency must be a positive integer" }
+    }
+    c
+}
+
+priv fn parse_base_url(val: str) -> str fails { ArgError } {
+    if val.len() == 0u64 {
+        fail ArgError { msg: "base URL cannot be empty" }
+    }
+    val.clone()
+}
+
+priv fn write_stdout(bytes: [u8]) -> bool needs { std.sys.Stdio } {
+    try {
+        std.sys.Stdio.write_out_no_sigpipe(bytes)?
+        true
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => true,
+        err => {
+            std.sys.Stdio.eprintln("Error writing stdout: $err")
+            false
+        },
+    }
+}
+
+priv fn parse_args() -> CliArgs needs { std.sys.Env } fails { ArgError } {
+    let out: CliArgs = CliArgs {}
+    let end_of_opts: bool = false
+    let i: u64 = 0u64
+    loop {
+        let .Some(a) = std.sys.Env.arg(i) else { break }
+        if end_of_opts {
+            fail ArgError { msg: "unknown argument: $a" }
+        } else if a == "--" {
+            end_of_opts = true
+        } else if a == "-h" || a == "--help" {
+            out.show_help = true
+        } else if a == "-v" || a == "--version" {
+            out.show_version = true
+        } else if a == "-u" || a == "--source-urls" || a == "--sourceUrls" {
+            out.source_urls = true
+        } else if a == "--allow-http" {
+            out.allow_http = true
+            out.allow_private_ips = true
+        } else if a == "--allow-private-ips" {
+            out.allow_private_ips = true
+        } else if a == "--profile" {
+            out.profile = true
+        } else if a == "-n" || a == "--number" {
+            i += 1u64
+            let .Some(val) = std.sys.Env.arg(i) else { fail ArgError { msg: "missing value for $a" } }
+            out.number = parse_story_count(val)?
+        } else if (try std.text.strip_prefix(a, "-n=")) is .Ok(val) {
+            out.number = parse_story_count(val)?
+        } else if (try std.text.strip_prefix(a, "--number=")) is .Ok(val) {
+            out.number = parse_story_count(val)?
+        } else if a == "-c" || a == "--concurrency" {
+            i += 1u64
+            let .Some(val) = std.sys.Env.arg(i) else { fail ArgError { msg: "missing value for $a" } }
+            out.concurrency = parse_concurrency(val)?
+        } else if (try std.text.strip_prefix(a, "-c=")) is .Ok(val) {
+            out.concurrency = parse_concurrency(val)?
+        } else if (try std.text.strip_prefix(a, "--concurrency=")) is .Ok(val) {
+            out.concurrency = parse_concurrency(val)?
+        } else if a == "--base-url" {
+            i += 1u64
+            let .Some(val) = std.sys.Env.arg(i) else { fail ArgError { msg: "missing value for --base-url" } }
+            out.base_url = parse_base_url(val)?
+        } else if (try std.text.strip_prefix(a, "--base-url=")) is .Ok(val) {
+            out.base_url = parse_base_url(val)?
+        } else {
+            fail ArgError { msg: "unknown argument: $a" }
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn help_text() -> str {
+    "Usage: blood-hn [options]\n\nOptions:\n  -n, --number <N>       Number of top stories to show (default: 5, max: 500)\n  -c, --concurrency <C>  Max concurrent HTTP requests (default: 64)\n  -u, --source-urls      Show raw source URLs\n  --base-url <URL>       Override Hacker News API base URL\n  --allow-http           Allow cleartext http:// and private IPs (for local mock servers)\n  --allow-private-ips    Allow RFC 6890 private/proxy IPs over HTTPS (TLS still verified)\n  --profile              Print phase timings and connection reuse stats to stderr\n  -h, --help             Show help\n  -v, --version          Show version\n"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let args: CliArgs = try {
+        parse_args()?
+    } catch {
+        ArgError { msg } => {
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 2u8
+        },
+    }
+    if args.show_help {
+        let _ = write_stdout(help_text())
+        return 0u8
+    }
+    if args.show_version {
+        let _ = write_stdout("${VERSION}\n")
+        return 0u8
+    }
+
+    let pool_cap: u64 = args.concurrency
+    let cfg: http.ClientReactorConfig = http.ClientReactorConfig.default()
+        .with_allow_http(args.allow_http)
+        .with_allow_private_ips(args.allow_private_ips)
+        .with_max_idle_per_host(pool_cap)
+        .with_max_idle_total(pool_cap)
+        .with_max_conns_per_host(args.concurrency)
+
+    provide { std.tasks.PoolTasks, http.DnsLookup, http.Client.Reactor(cfg) } {
+        let t_start: u64 = std.sys.Clock.now()
+        let ids: Vec<i64> = try {
+            fetch_top_story_ids(args.base_url, args.number)?
+        } catch {
+            err => {
+                std.sys.Stdio.eprintln("Error fetching top stories: $err")
+                return 1u8
+            },
+        }
+        let t_ids: u64 = std.sys.Clock.now()
+        let summary: FetchSummary = fetch_stories(args.base_url, ids.view_of(), args.concurrency)
+        let t_print0: u64 = std.sys.Clock.now()
+
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(summary.stories.len() * 256u64)
+        for story in summary.stories {
+            format_story_into(mut buf, story, args.source_urls)
+        }
+        let write_ok: bool = write_stdout(buf.view_of())
+        let t_end: u64 = std.sys.Clock.now()
+
+        for err in summary.failures {
+            std.sys.Stdio.eprintln("Warning: $err")
+        }
+        if args.profile {
+            let ids_ms: u64 = (t_ids - t_start) / 1_000_000u64
+            let fetch_ms: u64 = summary.fetch_ns / 1_000_000u64
+            let decode_us: u64 = summary.decode_ns / 1_000u64
+            let print_us: u64 = (t_end - t_print0) / 1_000u64
+            let total_ms: u64 = (t_end - t_start) / 1_000_000u64
+            let dials: u64 = http.ClientReactorCtrl.dials()
+            let reuses: u64 = http.ClientReactorCtrl.reuses()
+            std.sys.Stdio.eprintln("profile: total=${total_ms}ms ids=${ids_ms}ms fetch=${fetch_ms}ms decode=${decode_us}us print=${print_us}us stories=${summary.stories.len()} nulls=${summary.null_items} failures=${summary.failures.len()} dials=${dials} reuses=${reuses}")
+        }
+
+        if !write_ok || summary.failures.len() > 0u64 {
+            1u8
+        } else {
+            0u8
+        }
+    }
+}

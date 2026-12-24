@@ -1,0 +1,639 @@
+namespace blood_hn
+
+test "sanitize strips C0, ESC, DEL, and C1 controls while keeping UTF-8" {
+    let dirty: str = "Hello \x1b]8;;https://evil.test\x07World\n\t\x7f!"
+    let clean: str = sanitize_terminal_text(dirty)
+    assert !std.text.contains(clean, "\x1b")
+    assert !std.text.contains(clean, "\x07")
+    assert !std.text.contains(clean, "\n")
+    assert std.text.contains(clean, "Hello ")
+    assert std.text.contains(clean, "World!")
+}
+
+test "format_story emits OSC 8 clickable title and falls back for missing URL" {
+    let with_url: Story = Story {
+        id: 12345i64,
+        title: .Some("Blood Language"),
+        url: .Some("https://blood-lang.org"),
+        score: .Some(99i64),
+        descendants: .Some(42i64),
+        by: .Some("alice"),
+    }
+    let out1: str = format_story(with_url, false)
+    assert std.text.contains(out1, "\x1b]8;;https://blood-lang.org\x1b\\Blood Language\x1b]8;;\x1b\\")
+    assert std.text.contains(out1, "score: 99\tcomments: 42\tuser: alice")
+    assert std.text.contains(out1, "https://news.ycombinator.com/item?id=12345")
+    assert !std.text.contains(out1, "\x1b[38;2;214;116;156m")
+
+    let out1_src: str = format_story(with_url, true)
+    assert std.text.contains(out1_src, "\x1b[38;2;214;116;156mhttps://blood-lang.org\x1b[0m")
+
+    let ask_hn: Story = Story {
+        id: 999i64,
+        title: .Some("Ask HN: Favorite systems language?"),
+        url: .None,
+        score: .Some(10i64),
+        descendants: .None,
+        by: .None,
+    }
+    let out2: str = format_story(ask_hn, true)
+    assert std.text.contains(out2, "\x1b]8;;https://news.ycombinator.com/item?id=999\x1b\\Ask HN: Favorite systems language?\x1b]8;;\x1b\\")
+    assert std.text.contains(out2, "comments: 0\tuser: unknown")
+}
+
+test "decode_story_or_null handles valid JSON, null, and missing optional fields" {
+    let s1: Option<Story> = decode_story_or_null("{\"id\":7,\"title\":\"Hi\",\"score\":3}", "u")?
+    assert s1 == .Some(Story { id: 7i64, title: .Some("Hi"), url: .None, score: .Some(3i64), descendants: .None, by: .None })
+    let s2: Option<Story> = decode_story_or_null("null", "u")?
+    assert s2 == .None
+}
+
+// Local mock HTTP server testing ordering, null item, missing URL, HTTP 500, and concurrency cap
+priv service MockStats {
+    fn on_enter()
+    fn on_leave()
+    fn max_in_flight() -> u64
+}
+
+priv layer MockStatsMem: MockStats {
+    let cur: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let peak: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn on_enter() {
+        let now: u64 = cur.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+        loop {
+            let prev: u64 = peak.load(std.sync.Ordering.Acquire)
+            if now <= prev { break }
+            let (_, ok): (u64, bool) = peak.compare_exchange(prev, now, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if ok { break }
+        }
+    }
+    fn on_leave() {
+        let _ = cur.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+    }
+    fn max_in_flight() -> u64 { peak.load(std.sync.Ordering.Acquire) }
+}
+
+priv layer MockHnEx: http.Exchange needs { MockStats } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v0/topstories.json", 1u32)?
+        b.add(http.Method.Get, "/v0/item/{id}", 2u32)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        match req.route_id() {
+            1u32 => http.Outcome.Reply(http.Response.text(200u16, "[10,20,30,40,50]")),
+            2u32 => {
+                MockStats.on_enter()
+                defer MockStats.on_leave()
+                let p: str = req.param(0u64) ?? ""
+                if p == "10.json" {
+                    http.Outcome.Reply(http.Response.text(200u16, "{\"id\":10,\"title\":\"First\",\"url\":\"https://one.test\",\"score\":50,\"descendants\":5,\"by\":\"a\"}"))
+                } else if p == "20.json" {
+                    http.Outcome.Reply(http.Response.text(200u16, "null"))
+                } else if p == "30.json" {
+                    http.Outcome.Reply(http.Response.text(500u16, "boom"))
+                } else if p == "40.json" {
+                    http.Outcome.Reply(http.Response.text(200u16, "{\"id\":40,\"title\":\"Ask HN: No URL\",\"score\":12,\"by\":\"b\"}"))
+                } else if p == "50.json" {
+                    http.Outcome.Reply(http.Response.text(200u16, "{\"id\":50,\"title\":\"Last\\u001b[31mRed\",\"url\":\"https://five.test\",\"score\":9,\"by\":\"c\"}"))
+                } else {
+                    http.Outcome.Reply(http.Response.status(404u16))
+                }
+            },
+            _ => http.Outcome.Reply(http.Response.status(404u16)),
+        }
+    }
+}
+
+priv service MockStop {
+    fn stop()
+    fn is_stopped() -> bool
+}
+
+priv layer MockStopMem: MockStop {
+    let flag: std.sync.Atomic<u8> = std.sync.Atomic.new<u8>(0u8)
+    fn stop() { flag.store(1u8, std.sync.Ordering.Release) }
+    fn is_stopped() -> bool { flag.load(std.sync.Ordering.Acquire) != 0u8 }
+}
+
+priv layer MockStopTicker: http.Ticker needs { MockStop } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if MockStop.is_stopped() { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}
+
+test "mock server: ordering, null item, missing URL, HTTP 500 resilience, concurrency limit, OSC 8 bytes" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, MockStatsMem, MockStopMem,
+        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.release(move port_ch)
+
+        scope {
+            let srv_task = fork {
+                let bound: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(5u64), drain_ms: 100u64 })
+                if move bound is .Ok((srv, handle)) {
+                    defer handle.release()
+                    let _ = port_ch.try_send(srv.port())
+                    provide { MockHnEx, MockStopTicker } {
+                        let _: Option<()> = try srv.run()
+                    }
+                } else {
+                    let _ = port_ch.try_send(0u16)
+                }
+            }
+            defer {
+                MockStop.stop()
+                let _ = std.tasks.Task.join_ok(move srv_task)
+            }
+            let port: u16 = port_ch.recv()?
+            assert port > 0u16
+            let base: str = "http://127.0.0.1:${port}/v0"
+            let cfg: http.ClientReactorConfig = http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true)
+
+            provide { http.LiteralLookup, http.Client.Reactor(cfg) } {
+                let ids: Vec<i64> = fetch_top_story_ids(base, 5u64)?
+                assert ids == [10i64, 20i64, 30i64, 40i64, 50i64]
+                let summary: FetchSummary = fetch_stories(base, ids.view_of(), 2u64)
+                assert summary.stories.len() == 3u64
+                assert summary.stories[0].id == 10i64
+                assert summary.stories[1].id == 40i64
+                assert summary.stories[2].id == 50i64
+                assert summary.null_items == 1u64
+                assert summary.failures.len() == 1u64
+                assert MockStats.max_in_flight() <= 2u64
+
+                let out0: str = format_story(summary.stories[0], false)
+                let out1: str = format_story(summary.stories[1], false)
+                let out2: str = format_story(summary.stories[2], false)
+                assert std.text.contains(out0, "\x1b]8;;https://one.test\x1b\\First\x1b]8;;\x1b\\")
+                assert std.text.contains(out1, "\x1b]8;;https://news.ycombinator.com/item?id=40\x1b\\Ask HN: No URL\x1b]8;;\x1b\\")
+                assert std.text.contains(out2, "\x1b]8;;https://five.test\x1b\\Last[31mRed\x1b]8;;\x1b\\")
+            }
+        }
+    }
+}
+
+priv service SlowGate {
+    fn enter()
+    fn leave()
+    fn peak() -> u64
+    fn reset()
+}
+
+priv layer SlowGateMem: SlowGate {
+    let cur: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    let peak_n: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn enter() {
+        let now: u64 = cur.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+        loop {
+            let prev: u64 = peak_n.load(std.sync.Ordering.Acquire)
+            if now <= prev { break }
+            let (_, ok): (u64, bool) = peak_n.compare_exchange(prev, now, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+            if ok { break }
+        }
+    }
+    fn leave() {
+        let _ = cur.fetch_sub(1u64, std.sync.Ordering.AcqRel)
+    }
+    fn peak() -> u64 { peak_n.load(std.sync.Ordering.Acquire) }
+    fn reset() {
+        cur.store(0u64, std.sync.Ordering.Release)
+        peak_n.store(0u64, std.sync.Ordering.Release)
+    }
+}
+
+priv layer SlowHnEx: http.Exchange needs { SlowGate, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/v0/item/{id}", 1u32)?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        SlowGate.enter()
+        defer SlowGate.leave()
+        std.sys.Clock.sleep(std.time.millis(40i64))
+        http.Outcome.Reply(http.Response.text(200u16, "{\"id\":1,\"title\":\"slow\"}"))
+    }
+}
+
+priv fn slow_ids(n: u64) -> Vec<i64> {
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        out.push((i + 1u64).to_i64())
+    }
+    out
+}
+
+test "concurrency above 64 opens more than 64 connections when max_conns_per_host matches" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Live,
+        std.tasks.PoolTasks, SlowGateMem, MockStopMem,
+        http.SseHub.None, http.WorkerLane.None, http.PipeLane.None,
+    } {
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new<u16>(1u64)
+        defer std.sync.Channel.release(move port_ch)
+
+        scope {
+            let srv_task = fork {
+                let bound: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig { tick_ms: .Some(5u64), drain_ms: 100u64 })
+                if move bound is .Ok((srv, handle)) {
+                    defer handle.release()
+                    let _ = port_ch.try_send(srv.port())
+                    provide { SlowHnEx, MockStopTicker } {
+                        let _: Option<()> = try srv.run()
+                    }
+                } else {
+                    let _ = port_ch.try_send(0u16)
+                }
+            }
+            defer {
+                MockStop.stop()
+                let _ = std.tasks.Task.join_ok(move srv_task)
+            }
+            let port: u16 = port_ch.recv()?
+            assert port > 0u16
+            let base: str = "http://127.0.0.1:${port}/v0"
+            let ids: Vec<i64> = slow_ids(100u64)
+
+            let cfg_default: http.ClientReactorConfig = http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true)
+                .with_max_idle_per_host(100u64)
+                .with_max_idle_total(100u64)
+            provide { http.LiteralLookup, http.Client.Reactor(cfg_default) } {
+                SlowGate.reset()
+                let s0: FetchSummary = fetch_stories(base, ids.view_of(), 100u64)
+                assert s0.failures.len() == 0u64
+                assert http.ClientReactorCtrl.dials() <= 64u64
+            }
+
+            let cfg_wide: http.ClientReactorConfig = http.ClientReactorConfig.default()
+                .with_allow_http(true)
+                .with_allow_private_ips(true)
+                .with_max_conns_per_host(100u64)
+                .with_max_idle_per_host(100u64)
+                .with_max_idle_total(100u64)
+            provide { http.LiteralLookup, http.Client.Reactor(cfg_wide) } {
+                SlowGate.reset()
+                let s1: FetchSummary = fetch_stories(base, ids.view_of(), 100u64)
+                assert s1.failures.len() == 0u64
+                assert http.ClientReactorCtrl.dials() > 64u64
+            }
+        }
+    }
+}
+
+test "sanitize fast path, format_story_into parity, and control-only source URL" {
+    let clean: str = "Plain ASCII + café 🚀"
+    assert sanitize_terminal_text(clean) == clean
+
+    let dirty_url: Story = Story {
+        id: 42i64,
+        title: .Some("A\x1b[31mB\u{9b}C"),
+        url: .Some("\x1b\x07\x7f"),
+        score: .Some(7i64),
+        descendants: .Some(3i64),
+        by: .Some("bob"),
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    format_story_into(mut buf, dirty_url, true)
+    let from_buf: str = buf.into_str_lossy()
+    let from_str: str = format_story(dirty_url, true)
+    assert from_buf == from_str
+    assert std.text.contains(from_buf, "\x1b]8;;https://news.ycombinator.com/item?id=42\x1b\\A[31mBC\x1b]8;;\x1b\\")
+    assert !std.text.contains(from_buf, "\x1b[38;2;214;116;156m")
+}
+
+test "decode_story_bytes_or_null handles whitespace, null, empty, and invalid JSON" {
+    let padded: [u8] = "  {\"id\":9,\"title\":\"Bytes\"} \n"
+    let s1: Option<Story> = decode_story_bytes_or_null(padded, "u")?
+    assert s1 == .Some(Story { id: 9i64, title: .Some("Bytes"), url: .None, score: .None, descendants: .None, by: .None })
+    let null_bytes: [u8] = "  null\t"
+    assert decode_story_bytes_or_null(null_bytes, "u")? == .None
+    let empty_bytes: [u8] = "   "
+    assert decode_story_bytes_or_null(empty_bytes, "u")? == .None
+    let bad_bytes: [u8] = "{not-json}"
+    assert (try decode_story_bytes_or_null(bad_bytes, "u")) is .Err(_)
+}
+
+test "parse_args supports = forms, max 500 validation, and --" {
+    provide { std.sys.Env.Test } {
+        let d: CliArgs = parse_args()?
+        assert d.number == 5u64
+        assert d.concurrency == 64u64
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("-n=10")
+        std.sys.Env.Test.push_arg("-c=128")
+        std.sys.Env.Test.push_arg("--base-url=http://localhost:9000")
+        let a: CliArgs = parse_args()?
+        assert a.number == 10u64
+        assert a.concurrency == 128u64
+        assert a.base_url == "http://localhost:9000"
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("--number=500")
+        std.sys.Env.Test.push_arg("--concurrency=32")
+        std.sys.Env.Test.push_arg("--")
+        let a: CliArgs = parse_args()?
+        assert a.number == 500u64
+        assert a.concurrency == 32u64
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("-n")
+        std.sys.Env.Test.push_arg("501")
+        assert (try parse_args()) is .Err(_)
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("-n=0")
+        assert (try parse_args()) is .Err(_)
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("--")
+        std.sys.Env.Test.push_arg("extra")
+        assert (try parse_args()) is .Err(_)
+    }
+}
+
+test "story_target_url validates schemes and sanitizes dirty URLs; osc8_link formats escapes" {
+    assert osc8_link("https://example.com", "Example") == "\x1b]8;;https://example.com\x1b\\Example\x1b]8;;\x1b\\"
+
+    let clean_https: Story = Story { id: 1i64, url: .Some("https://blood-lang.org/docs") }
+    assert story_target_url(clean_https) == "https://blood-lang.org/docs"
+
+    let clean_http: Story = Story { id: 2i64, url: .Some("http://example.org/path") }
+    assert story_target_url(clean_http) == "http://example.org/path"
+
+    let js_url: Story = Story { id: 3i64, url: .Some("javascript:alert(1)") }
+    assert story_target_url(js_url) == "https://news.ycombinator.com/item?id=3"
+
+    let file_url: Story = Story { id: 4i64, url: .Some("file:///etc/passwd") }
+    assert story_target_url(file_url) == "https://news.ycombinator.com/item?id=4"
+
+    let ftp_url: Story = Story { id: 5i64, url: .Some("ftp://example.com/file") }
+    assert story_target_url(ftp_url) == "https://news.ycombinator.com/item?id=5"
+
+    let empty_url: Story = Story { id: 6i64, url: .Some("") }
+    assert story_target_url(empty_url) == "https://news.ycombinator.com/item?id=6"
+
+    let dirty_valid_https: Story = Story { id: 7i64, url: .Some("\x1bhttps://example.com/a\x07b") }
+    assert story_target_url(dirty_valid_https) == "https://example.com/ab"
+
+    let dirty_valid_http: Story = Story { id: 8i64, url: .Some("http://ok\u{9b}.test/p") }
+    assert story_target_url(dirty_valid_http) == "http://ok.test/p"
+
+    let dirty_js: Story = Story { id: 9i64, url: .Some("\x1bjavascript:alert(1)") }
+    assert story_target_url(dirty_js) == "https://news.ycombinator.com/item?id=9"
+
+    let missing_url: Story = Story { id: 10i64, url: .None }
+    assert story_target_url(missing_url) == "https://news.ycombinator.com/item?id=10"
+}
+
+test "sanitize_terminal_text respects C0, DEL, and C1 byte boundaries" {
+    assert sanitize_terminal_text("\x00\x1f ~") == " ~"
+    assert sanitize_terminal_text("\x7e\x7f\x7e") == "~~"
+    assert sanitize_terminal_text("\u{80}\u{9f}\u{a0}¿") == "\u{a0}¿"
+    assert sanitize_terminal_text("a\x00b\x1fc d~e\x7ff\u{80}g\u{9f}h\u{a0}i") == "abc d~efgh\u{a0}i"
+    assert sanitize_terminal_text("café 🚀") == "café 🚀"
+}
+
+test "property: sanitize_terminal_text removes all C0/DEL/C1 controls and is idempotent" (seed: u64, mut random: std.Tape) {
+    let raw: str = random.utf8(64u64)
+    let clean: str = sanitize_terminal_text(raw)
+    let bytes: [u8] = clean
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        let b: u8 = bytes[i]
+        assert b >= 0x20u8 && b != 0x7fu8
+        if b == 0xc2u8 && i + 1u64 < bytes.len() {
+            assert bytes[i + 1u64] < 0x80u8 || bytes[i + 1u64] > 0x9fu8
+        }
+        i += 1u64
+    }
+    assert sanitize_terminal_text(clean) == clean
+}
+
+test "format_story_into defaults missing fields, sanitizes user and source URL, and preserves sequential buffer" {
+    let empty: Story = Story { id: 77i64 }
+    let empty_out: str = format_story(empty, true)
+    assert std.text.contains(empty_out, "\x1b]8;;https://news.ycombinator.com/item?id=77\x1b\\Untitled\x1b]8;;\x1b\\")
+    assert std.text.contains(empty_out, "score: 0\tcomments: 0\tuser: unknown")
+    assert !std.text.contains(empty_out, "\x1b[38;2;214;116;156m")
+
+    let s1: Story = Story {
+        id: 1i64,
+        title: .Some("First"),
+        url: .Some("https://one.test/\x1b[31mpath\x07"),
+        score: .Some(10i64),
+        descendants: .Some(2i64),
+        by: .Some("alice\x1b[31m\n"),
+    }
+    let s2: Story = Story {
+        id: 2i64,
+        title: .Some("Middle"),
+        url: .Some("\x1b\x07\x7f"),
+        score: .Some(20i64),
+        descendants: .Some(4i64),
+        by: .Some("bob"),
+    }
+    let s3: Story = Story {
+        id: 3i64,
+        title: .Some("Third"),
+        url: .Some("https://three.test"),
+        score: .Some(30i64),
+        descendants: .Some(6i64),
+        by: .Some("carol"),
+    }
+    assert std.text.contains(format_story(s1, true), "user: alice[31m\x1b[0m\n")
+    assert std.text.contains(format_story(s1, true), "\x1b[38;2;214;116;156mhttps://one.test/[31mpath\x1b[0m\n")
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(512u64)
+    format_story_into(mut buf, s1, true)
+    format_story_into(mut buf, s2, true)
+    format_story_into(mut buf, s3, true)
+    let combined: str = buf.into_str_lossy()
+
+    let expected: str = format_story(s1, true)
+    expected.push(format_story(s2, true))
+    expected.push(format_story(s3, true))
+    assert combined == expected
+}
+
+test "fetch_top_story_ids handles truncation, clamping, empty list, and error variants via Client.Stub" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/v0/topstories.json", 200u16, "[1,2,3,4,5]")
+        assert fetch_top_story_ids("https://hn.test/v0", 3u64)? == [1i64, 2i64, 3i64]
+        assert fetch_top_story_ids("https://hn.test/v0", 10u64)? == [1i64, 2i64, 3i64, 4i64, 5i64]
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v0/topstories.json", 200u16, "[]")
+        assert fetch_top_story_ids("https://hn.test/v0", 5u64)? == []
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v0/topstories.json", 503u16, "unavailable")
+        let r_status: Result<Vec<i64>, HnError> = try fetch_top_story_ids("https://hn.test/v0", 5u64)
+        assert r_status == .Err(HnError.HttpStatus { url: "https://hn.test/v0/topstories.json", status: 503u16 })
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_get("/v0/topstories.json", 200u16, "{bad")
+        let r_decode: Result<Vec<i64>, HnError> = try fetch_top_story_ids("https://hn.test/v0", 5u64)
+        assert r_decode is .Err(HnError.Decode { .. })
+
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/v0/topstories.json" }, http.RequestError.Connect { detail: "refused" })
+        let r_transport: Result<Vec<i64>, HnError> = try fetch_top_story_ids("https://hn.test/v0", 5u64)
+        assert r_transport is .Err(HnError.Transport { .. })
+    }
+}
+
+test "fetch_stories handles empty ids and exact HttpStatus, Decode, and Transport errors via Client.Stub" {
+    provide { std.sys.Clock.Fixed, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let empty_ids: Vec<i64> = []
+        let empty_sum: FetchSummary = fetch_stories("https://hn.test/v0", empty_ids.view_of(), 4u64)
+        assert empty_sum.stories.len() == 0u64
+        assert empty_sum.failures.len() == 0u64
+        assert empty_sum.null_items == 0u64
+
+        http.ClientStubCtrl.on_get("/v0/item/1.json", 200u16, "{\"id\":1,\"title\":\"Ok\"}")
+        http.ClientStubCtrl.on_get("/v0/item/2.json", 200u16, "null")
+        http.ClientStubCtrl.on_get("/v0/item/3.json", 404u16, "missing")
+        http.ClientStubCtrl.on_get("/v0/item/4.json", 200u16, "{not-json")
+        http.ClientStubCtrl.on_error(http.Method.Get, http.StubMatch.Exact { path: "/v0/item/5.json" }, http.RequestError.Connect { detail: "reset" })
+        http.ClientStubCtrl.on_get("/v0/item/6.json", 200u16, "{\"id\":6,\"title\":\"Still here\"}")
+
+        let ids: Vec<i64> = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64]
+        let sum: FetchSummary = fetch_stories("https://hn.test/v0", ids.view_of(), 3u64)
+        assert sum.stories.len() == 2u64
+        assert sum.stories[0].id == 1i64
+        assert sum.stories[1].id == 6i64
+        assert sum.null_items == 1u64
+        assert sum.failures.len() == 3u64
+        assert sum.failures[0] == HnError.HttpStatus { url: "https://hn.test/v0/item/3.json", status: 404u16 }
+        assert sum.failures[1] is HnError.Decode { .. }
+        assert sum.failures[2] is HnError.Transport { .. }
+    }
+}
+
+test "parse_args covers all flags, aliases, space-separated values, and error cases" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("-h")
+        std.sys.Env.Test.push_arg("-v")
+        std.sys.Env.Test.push_arg("-u")
+        std.sys.Env.Test.push_arg("--profile")
+        std.sys.Env.Test.push_arg("--allow-private-ips")
+        let a: CliArgs = parse_args()?
+        assert a.show_help
+        assert a.show_version
+        assert a.source_urls
+        assert a.profile
+        assert a.allow_private_ips
+        assert !a.allow_http
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("--help")
+        std.sys.Env.Test.push_arg("--version")
+        std.sys.Env.Test.push_arg("--sourceUrls")
+        std.sys.Env.Test.push_arg("--allow-http")
+        let a: CliArgs = parse_args()?
+        assert a.show_help
+        assert a.show_version
+        assert a.source_urls
+        assert a.allow_http
+        assert a.allow_private_ips
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("--source-urls")
+        std.sys.Env.Test.push_arg("-n")
+        std.sys.Env.Test.push_arg("12")
+        std.sys.Env.Test.push_arg("-c")
+        std.sys.Env.Test.push_arg("16")
+        std.sys.Env.Test.push_arg("--base-url")
+        std.sys.Env.Test.push_arg("https://custom.test/v0")
+        let a: CliArgs = parse_args()?
+        assert a.source_urls
+        assert a.number == 12u64
+        assert a.concurrency == 16u64
+        assert a.base_url == "https://custom.test/v0"
+    }
+
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.push_arg("--number")
+        std.sys.Env.Test.push_arg("25")
+        std.sys.Env.Test.push_arg("--concurrency")
+        std.sys.Env.Test.push_arg("8")
+        let a: CliArgs = parse_args()?
+        assert a.number == 25u64
+        assert a.concurrency == 8u64
+    }
+
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("-n"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("--number"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("-c"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("--concurrency"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("--base-url"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("--base-url="); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("-n"); std.sys.Env.Test.push_arg("abc"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("-c"); std.sys.Env.Test.push_arg("0"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("-c=0"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("-c=xyz"); assert (try parse_args()) is .Err(_) }
+    provide { std.sys.Env.Test } { std.sys.Env.Test.push_arg("--bogus"); assert (try parse_args()) is .Err(_) }
+}
+
+priv shareable service FakeStdioMode {
+    fn mode() -> u8
+    fn record_err()
+    fn err_count() -> u64
+}
+
+priv layer FakeStdioState(initial_mode: u8): FakeStdioMode {
+    let cur_mode: u8 = initial_mode
+    let errs: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn mode() -> u8 { cur_mode }
+    fn record_err() { let _ = errs.fetch_add(1u64, std.sync.Ordering.AcqRel) }
+    fn err_count() -> u64 { errs.load(std.sync.Ordering.Acquire) }
+}
+
+priv layer FakeStdio: std.sys.Stdio needs { FakeStdioMode } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } { () }
+    fn eprintln(_s: str) { FakeStdioMode.record_err() }
+    fn is_tty(_fd: i32) -> bool { false }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {
+        let m: u8 = FakeStdioMode.mode()
+        if m == 1u8 {
+            fail std.sys.IoError { kind: .BrokenPipe, path: "" }
+        } else if m == 2u8 {
+            fail std.sys.IoError { kind: .Denied, path: "stdout" }
+        }
+    }
+    fn write_err_bytes_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } { () }
+}
+
+test "write_stdout handles normal output, BrokenPipe, and other IoErrors" {
+    provide { std.sys.Stdio.Capture } {
+        assert write_stdout("hello\n")
+        assert std.sys.Stdio.CaptureControl.stdout_text()? == "hello\n"
+        assert std.sys.Stdio.CaptureControl.stderr_text()? == ""
+    }
+
+    provide { FakeStdioState(1u8), FakeStdio } {
+        assert write_stdout("hello\n")
+        assert FakeStdioMode.err_count() == 0u64
+    }
+
+    provide { FakeStdioState(2u8), FakeStdio } {
+        assert !write_stdout("hello\n")
+        assert FakeStdioMode.err_count() == 1u64
+    }
+}

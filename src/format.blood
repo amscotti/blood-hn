@@ -1,0 +1,149 @@
+namespace blood_hn
+
+pub const HN_ITEM_URL_PREFIX: str = "https://news.ycombinator.com/item?id="
+
+priv fn control_len_at(bytes: [u8], i: u64) -> u64 {
+    let b: u8 = bytes[i]
+    if b < 0x20u8 || b == 0x7fu8 {
+        1u64
+    } else if b == 0xc2u8 && i + 1u64 < bytes.len() && bytes[i + 1u64] >= 0x80u8 && bytes[i + 1u64] <= 0x9fu8 {
+        2u64
+    } else {
+        0u64
+    }
+}
+
+priv fn has_control_bytes(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        if control_len_at(bytes, i) > 0u64 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Write `raw` into `out` with ASCII C0 controls (0x00..0x1F, 0x7F) and UTF-8 C1 controls
+/// (U+0080..U+009F) stripped, copying contiguous clean spans with `push_bytes`.
+pub fn sanitize_terminal_text_into(mut out: std.bytes.Bytes, raw: str) {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let skip: u64 = control_len_at(bytes, i)
+        if skip > 0u64 {
+            if i > start {
+                out.push_bytes(bytes[start..i])
+            }
+            i += skip
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start < n {
+        out.push_bytes(bytes[start..n])
+    }
+}
+
+/// Strip ASCII C0 controls (0x00..0x1F, 0x7F) and UTF-8 C1 controls (U+0080..U+009F)
+/// so untrusted Hacker News titles or URLs cannot inject terminal escape sequences.
+/// Returns a clone directly when clean and uses lossy UTF-8 decoding when sanitizing.
+pub fn sanitize_terminal_text(raw: str) -> str {
+    let bytes: [u8] = raw
+    if !has_control_bytes(bytes) {
+        return raw.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    sanitize_terminal_text_into(mut out, raw)
+    out.into_str_lossy()
+}
+
+priv fn is_http_url(s: str) -> bool {
+    s.len() > 0u64 && (s.starts_with("https://") || s.starts_with("http://"))
+}
+
+priv fn write_story_target_url(mut out: std.bytes.Bytes, story: Story) {
+    match story.url {
+        .Some(u) => {
+            let bytes: [u8] = u
+            if !has_control_bytes(bytes) {
+                if is_http_url(u) {
+                    out.push_str(u)
+                } else {
+                    out.push_str(HN_ITEM_URL_PREFIX)
+                    out.push_i64(story.id)
+                }
+            } else {
+                let clean: str = sanitize_terminal_text(u)
+                if is_http_url(clean) {
+                    out.push_str(clean)
+                } else {
+                    out.push_str(HN_ITEM_URL_PREFIX)
+                    out.push_i64(story.id)
+                }
+            }
+        },
+        .None => {
+            out.push_str(HN_ITEM_URL_PREFIX)
+            out.push_i64(story.id)
+        },
+    }
+}
+
+/// Return the clickable target URL for a story: its external http(s) URL when present,
+/// falling back to the Hacker News discussion URL (e.g. for Ask HN / Show HN posts).
+priv fn story_target_url(story: Story) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    write_story_target_url(mut out, story)
+    out.into_str_lossy()
+}
+
+/// Wrap `label` in an OSC 8 terminal hyperlink pointing to `url`.
+priv fn osc8_link(url: str, label: str) -> str {
+    "\x1b]8;;${url}\x1b\\${label}\x1b]8;;\x1b\\"
+}
+
+/// Format one story matching amscotti/hn-node's color template (#FAB005 bold title,
+/// #B8B8B8 meta, #69C9D0 underlined HN URL, optional #D6749C source URL), with the
+/// title wrapped in a clickable OSC 8 hyperlink to the story's website, directly into `out`.
+pub fn format_story_into(mut out: std.bytes.Bytes, story: Story, show_source_url: bool) {
+    out.push_str("\x1b[1;38;2;250;176;5m\x1b]8;;")
+    write_story_target_url(mut out, story)
+    out.push_str("\x1b\\")
+    sanitize_terminal_text_into(mut out, story.title ?? "Untitled")
+    out.push_str("\x1b]8;;\x1b\\\x1b[0m\n\x1b[38;2;184;184;184mscore: ")
+    out.push_i64(story.score ?? 0i64)
+    out.push_str("\tcomments: ")
+    out.push_i64(story.descendants ?? 0i64)
+    out.push_str("\tuser: ")
+    sanitize_terminal_text_into(mut out, story.by ?? "unknown")
+    out.push_str("\x1b[0m\nurl: \x1b[4;38;2;105;201;208m")
+    out.push_str(HN_ITEM_URL_PREFIX)
+    out.push_i64(story.id)
+    out.push_str("\x1b[0m\n")
+    if show_source_url {
+        if story.url is .Some(raw_url) {
+            let mark: u64 = out.len()
+            out.push_str("\x1b[38;2;214;116;156m")
+            let after_prefix: u64 = out.len()
+            sanitize_terminal_text_into(mut out, raw_url)
+            if out.len() == after_prefix {
+                out.truncate(mark)
+            } else {
+                out.push_str("\x1b[0m\n")
+            }
+        }
+    }
+    out.push_byte('\n')
+}
+
+/// Format one story into an owned `str`.
+priv fn format_story(story: Story, show_source_url: bool) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    format_story_into(mut out, story, show_source_url)
+    out.into_str_lossy()
+}

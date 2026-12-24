@@ -1,0 +1,98 @@
+namespace blood_hn
+
+priv fn bench_payloads() -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.with_capacity(500u64)
+    for i in 0u64..500u64 {
+        let r: u64 = i % 100u64
+        let s: str = if r == 17u64 || r == 63u64 {
+            "null"
+        } else if r == 7u64 || r == 41u64 || r == 89u64 {
+            "{\"id\":40000${i},\"title\":\"Story ${i} \\u001b]8;;https://evil.test\\u0007ESC\\u001b[31m text\",\"url\":\"https://example.com/posts/${i}\",\"score\":123,\"descendants\":45,\"by\":\"user_${i}\"}"
+        } else if r < 15u64 {
+            "{\"id\":40000${i},\"title\":\"Ask HN: Systems programming in 2026? (#${i}) — café\",\"score\":42,\"descendants\":19,\"by\":\"asker_${i}\"}"
+        } else {
+            "{\"id\":40000${i},\"title\":\"Show HN: Fast zero-GC networking benchmark #${i} in Blood\",\"url\":\"https://engineering.example.org/2026/12/article-${i}/benchmark\",\"score\":321,\"descendants\":88,\"by\":\"author_${i}\"}"
+        }
+        out.push(std.bytes.of_str(s))
+    }
+    out
+}
+
+priv fn bench_stories() -> Vec<Story> {
+    let out: Vec<Story> = Vec.with_capacity(500u64)
+    for i in 0u64..500u64 {
+        let r: u64 = i % 100u64
+        let id: i64 = (40000000u64 + i).to_i64()
+        let st: Story = if r == 7u64 || r == 41u64 || r == 89u64 {
+            Story {
+                id,
+                title: .Some("Story ${i} \x1b]8;;https://evil.test\x07ESC\x1b[31m text"),
+                url: .Some("https://example.com/posts/${i}"),
+                score: .Some(123i64),
+                descendants: .Some(45i64),
+                by: .Some("user_${i}"),
+            }
+        } else if r < 15u64 {
+            Story {
+                id,
+                title: .Some("Ask HN: Systems programming in 2026? (#${i}) — café"),
+                url: .None,
+                score: .Some(42i64),
+                descendants: .Some(19i64),
+                by: .Some("asker_${i}"),
+            }
+        } else {
+            Story {
+                id,
+                title: .Some("Show HN: Fast zero-GC networking benchmark #${i} in Blood"),
+                url: .Some("https://engineering.example.org/2026/12/article-${i}/benchmark"),
+                score: .Some(321i64),
+                descendants: .Some(88i64),
+                by: .Some("author_${i}"),
+            }
+        }
+        out.push(st)
+    }
+    out
+}
+
+pub fn bench_decode_500(mut b: std.perf.Bencher) -> u64 {
+    let payloads: Vec<Vec<u8>> = bench_payloads()
+    let acc: u64 = 0u64
+    while b.step() {
+        for raw in payloads {
+            if (try decode_story_bytes_or_null(raw.view_of(), "https://hacker-news.firebaseio.com/v0/item/1.json")) is .Ok(.Some(_)) {
+                acc = acc.wrapping_add(1u64)
+            }
+        }
+        acc.black_box()
+    }
+    acc
+}
+
+pub fn bench_sanitize_500(mut b: std.perf.Bencher) -> u64 {
+    let stories: Vec<Story> = bench_stories()
+    let acc: u64 = 0u64
+    while b.step() {
+        for story in stories {
+            let t: str = sanitize_terminal_text(story.title ?? "Untitled")
+            acc = acc.wrapping_add(t.len())
+        }
+        acc.black_box()
+    }
+    acc
+}
+
+pub fn bench_format_500(mut b: std.perf.Bencher) -> u64 {
+    let stories: Vec<Story> = bench_stories()
+    let acc: u64 = 0u64
+    while b.step() {
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(stories.len() * 256u64)
+        for story in stories {
+            format_story_into(mut buf, story, true)
+        }
+        acc = acc.wrapping_add(buf.len())
+        acc.black_box()
+    }
+    acc
+}

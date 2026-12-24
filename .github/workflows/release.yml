@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to publish (e.g. v0.1.0)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            blood_cpu: generic
+          - os: ubuntu-24.04-arm
+            target: linux-arm64
+            blood_cpu: generic
+          - os: macos-15
+            target: macos-arm64
+            blood_cpu: ""
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag and Blood toolchain pin
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          case "$tag" in
+            v?*) ;;
+            *)
+              echo "error: release tag must start with 'v' (got '$tag')" >&2
+              exit 1
+              ;;
+          esac
+          ver="$(sed -n 's/^[[:space:]]*toolchain:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood)"
+          if [ -z "$ver" ]; then
+            echo "error: could not read toolchain pin from package.blood" >&2
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "BLOOD_VERSION=$ver" >> "$GITHUB_ENV"
+
+      - name: Install Clang on Linux
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends clang
+
+      - name: Install Blood toolchain
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://raw.githubusercontent.com/anomalyco/blood/v${BLOOD_VERSION}/tools/install/install.sh" -o "$tmp/install.sh"
+          sh "$tmp/install.sh" --version "${BLOOD_VERSION}"
+          rm -rf "$tmp"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Verify, lint, and test
+        run: |
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint
+          blood test
+
+      - name: Build release binary
+        env:
+          TARGET_BLOOD_CPU: ${{ matrix.blood_cpu }}
+        run: |
+          if [ -n "$TARGET_BLOOD_CPU" ]; then
+            export BLOOD_CPU="$TARGET_BLOOD_CPU"
+          fi
+          blood build --release blood_hn.main -o ./blood-hn
+
+      - name: Smoke test binary
+        run: |
+          ./blood-hn --version
+          ./blood-hn --help
+
+      - name: Package archive
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist
+          tar -czf "dist/blood-hn-${RELEASE_TAG}-${TARGET}.tar.gz" blood-hn README.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-hn-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish release
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum blood-hn-*.tar.gz | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="$INPUT_TAG"
+          else
+            tag="${GITHUB_REF_NAME}"
+          fi
+          if gh release view "$tag" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --repo "$REPO" --clobber
+          else
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              gh release create "$tag" dist/* --repo "$REPO" --target "$COMMIT_SHA" --title "blood-hn $tag" --generate-notes
+            else
+              gh release create "$tag" dist/* --repo "$REPO" --title "blood-hn $tag" --generate-notes
+            fi
+          fi
