@@ -1,0 +1,133 @@
+namespace blood_hn
+
+pub const DEFAULT_BASE_URL: str = "https://hacker-news.firebaseio.com/v0"
+pub const REQUEST_TIMEOUT_MS: u64 = 10_000u64
+
+@derive(std.Json, Eq, Show)
+pub struct Story {
+    pub id: i64,
+    pub title: Option<str> = Option.None,
+    pub url: Option<str> = Option.None,
+    pub score: Option<i64> = Option.None,
+    pub descendants: Option<i64> = Option.None,
+    pub by: Option<str> = Option.None,
+}
+
+@derive(Eq, Show)
+pub enum HnError {
+    HttpStatus { url: str, status: u16 },
+    Transport { url: str, detail: str },
+    Decode { url: str, detail: str },
+}
+
+pub struct FetchSummary {
+    pub stories: Vec<Story>,
+    pub failures: Vec<HnError>,
+    pub null_items: u64,
+    pub fetch_ns: u64,
+    pub decode_ns: u64,
+}
+
+pub fn decode_story_or_null(body: str, url: str) -> Option<Story> fails { HnError } {
+    let trimmed: str = body.trim()
+    if trimmed == "null" || trimmed.len() == 0u64 {
+        return Option.None
+    }
+    let story: Story = try {
+        std.json.decode<Story>(trimmed)?
+    } catch {
+        err => fail HnError.Decode { url: url.clone(), detail: err.format() },
+    }
+    Option.Some(story)
+}
+
+pub fn fetch_top_story_ids(base_url: str, count: u64) -> Vec<i64> needs { http.Client } fails { HnError } {
+    let url: str = "${base_url}/topstories.json"
+    let req: http.ClientRequest = http.ClientRequest.get(url.clone()).with_timeout(http.ClientTimeout {
+        connect_ms: REQUEST_TIMEOUT_MS,
+        headers_ms: REQUEST_TIMEOUT_MS,
+        total_ms: REQUEST_TIMEOUT_MS,
+        idle_ms: REQUEST_TIMEOUT_MS,
+    })
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        err => fail HnError.Transport { url: url.clone(), detail: "$err" },
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail HnError.HttpStatus { url: url.clone(), status: resp.status }
+    }
+    let text: str = try {
+        resp.text()?
+    } catch {
+        err => fail HnError.Decode { url: url.clone(), detail: "$err" },
+    }
+    let ids: Vec<i64> = try {
+        std.json.decode<Vec<i64>>(text)?
+    } catch {
+        err => fail HnError.Decode { url: url.clone(), detail: err.format() },
+    }
+    let limit: u64 = std.num.min(count, ids.len())
+    let out: Vec<i64> = Vec.with_capacity(limit)
+    for i in 0u64..limit {
+        out.push(ids[i])
+    }
+    out
+}
+
+/// Fetch all story items concurrently with bounded `max_in_flight` via `http.Client.execute_all`.
+/// Preserves ranking order, skips `null` deleted items, and collects per-item failures without
+/// aborting the rest of the batch.
+pub fn fetch_stories(base_url: str, ids: [i64], max_in_flight: u64) -> FetchSummary needs { http.Client, std.sys.Clock } {
+    let timeout: http.ClientTimeout = http.ClientTimeout {
+        connect_ms: REQUEST_TIMEOUT_MS,
+        headers_ms: REQUEST_TIMEOUT_MS,
+        total_ms: REQUEST_TIMEOUT_MS,
+        idle_ms: REQUEST_TIMEOUT_MS,
+    }
+    let reqs: Vec<http.ClientRequest> = Vec.with_capacity(ids.len())
+    let urls: Vec<str> = Vec.with_capacity(ids.len())
+    for id in ids {
+        let u: str = "${base_url}/item/${id}.json"
+        urls.push(u.clone())
+        reqs.push(http.ClientRequest.get(u).with_timeout(timeout))
+    }
+
+    let t0: u64 = std.sys.Clock.now()
+    let results: Vec<Result<http.ClientResponse, http.ClientError>> = http.Client.execute_all(reqs.view_of(), max_in_flight)
+    let t1: u64 = std.sys.Clock.now()
+
+    let stories: Vec<Story> = Vec.with_capacity(ids.len())
+    let failures: Vec<HnError> = Vec.new()
+    let null_items: u64 = 0u64
+
+    for i in 0u64..results.len() {
+        let url: str = urls[i]
+        match results[i] {
+            .Ok(resp) => {
+                if resp.status < 200u16 || resp.status >= 300u16 {
+                    failures.push(HnError.HttpStatus { url: url.clone(), status: resp.status })
+                } else {
+                    match (try resp.text()) {
+                        .Ok(body) => match (try decode_story_or_null(body, url.clone())) {
+                            .Ok(.Some(story)) => stories.push(story),
+                            .Ok(.None) => { null_items = null_items + 1u64 },
+                            .Err(err) => failures.push(err),
+                        },
+                        .Err(err) => failures.push(HnError.Decode { url: url.clone(), detail: "$err" }),
+                    }
+                }
+            },
+            .Err(err) => failures.push(HnError.Transport { url: url.clone(), detail: "$err" }),
+        }
+    }
+    let t2: u64 = std.sys.Clock.now()
+
+    FetchSummary {
+        stories,
+        failures,
+        null_items,
+        fetch_ns: t1 - t0,
+        decode_ns: t2 - t1,
+    }
+}

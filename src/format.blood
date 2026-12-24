@@ -1,0 +1,71 @@
+namespace blood_hn
+
+pub const HN_ITEM_URL_PREFIX: str = "https://news.ycombinator.com/item?id="
+
+/// Strip ASCII C0 controls (0x00..0x1F, 0x7F) and UTF-8 C1 controls (U+0080..U+009F)
+/// so untrusted Hacker News titles or URLs cannot inject terminal escape sequences.
+pub fn sanitize_terminal_text(raw: str) -> str {
+    let n: u64 = raw.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 {
+            i = i + 1u64
+        } else if b == 0xc2u8 && i + 1u64 < n && raw.byte(i + 1u64) >= 0x80u8 && raw.byte(i + 1u64) <= 0x9fu8 {
+            i = i + 2u64
+        } else {
+            out.push(b)
+            i = i + 1u64
+        }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+/// Return the clickable target URL for a story: its external http(s) URL when present,
+/// falling back to the Hacker News discussion URL (e.g. for Ask HN / Show HN posts).
+pub fn story_target_url(story: Story) -> str {
+    match story.url {
+        .Some(u) => {
+            let clean: str = sanitize_terminal_text(u)
+            if clean.len() > 0u64 && (std.text.starts_with(clean, "https://") || std.text.starts_with(clean, "http://")) {
+                clean
+            } else {
+                "${HN_ITEM_URL_PREFIX}${story.id}"
+            }
+        },
+        .None => "${HN_ITEM_URL_PREFIX}${story.id}",
+    }
+}
+
+/// Wrap `label` in an OSC 8 terminal hyperlink pointing to `url`.
+pub fn osc8_link(url: str, label: str) -> str {
+    "\x1b]8;;${url}\x1b\\${label}\x1b]8;;\x1b\\"
+}
+
+/// Format one story matching amscotti/hn-node's color template (#FAB005 bold title,
+/// #B8B8B8 meta, #69C9D0 underlined HN URL, optional #D6749C source URL), with the
+/// title wrapped in a clickable OSC 8 hyperlink to the story's website.
+pub fn format_story(story: Story, show_source_url: bool) -> str {
+    let title: str = sanitize_terminal_text(story.title ?? "Untitled")
+    let score: i64 = story.score ?? 0i64
+    let comments: i64 = story.descendants ?? 0i64
+    let user: str = sanitize_terminal_text(story.by ?? "unknown")
+    let hn_url: str = "${HN_ITEM_URL_PREFIX}${story.id}"
+    let target_url: str = story_target_url(story)
+    let linked_title: str = osc8_link(target_url, title)
+
+    let out: str = "\x1b[1;38;2;250;176;5m${linked_title}\x1b[0m\n"
+    out.push("\x1b[38;2;184;184;184mscore: ${score}\tcomments: ${comments}\tuser: ${user}\x1b[0m\n")
+    out.push("url: \x1b[4;38;2;105;201;208m${hn_url}\x1b[0m\n")
+    if show_source_url {
+        if story.url is .Some(raw_url) {
+            let clean_url: str = sanitize_terminal_text(raw_url)
+            if clean_url.len() > 0u64 {
+                out.push("\x1b[38;2;214;116;156m${clean_url}\x1b[0m\n")
+            }
+        }
+    }
+    out.push("\n")
+    out
+}
